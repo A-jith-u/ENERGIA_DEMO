@@ -24,6 +24,7 @@ export interface SensorReading {
   current: number;
   power_factor: number;
   power: number;
+  human_detected?: number | null;
   created_at: string;
 }
 
@@ -101,4 +102,28 @@ export async function checkHealth(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export interface Alert {
+  device_id: string;
+  room_name: string;
+  building: string;
+  floor: string;
+  power: number;
+  voltage: number;
+  current: number;
+  timestamp: string;
+  message: string;
+}
+
+export interface AlertsResponse {
+  alert_count: number;
+  alerts: Alert[];
+  timestamp: string;
+}
+
+export async function fetchAlerts(): Promise<AlertsResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/alerts`);
+  if (!response.ok) throw new Error('Failed to fetch alerts');
+  return response.json();
 }

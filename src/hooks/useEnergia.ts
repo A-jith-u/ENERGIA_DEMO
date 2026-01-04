@@ -3,10 +3,12 @@ import {
   fetchLatestReadings,
   fetchStats,
   fetchDeviceHistory,
+  fetchAlerts,
   checkHealth,
   type DeviceWithReading,
   type Stats,
   type SensorReading,
+  type AlertsResponse,
 } from '@/lib/api';
 
 const POLL_INTERVAL = 5000; // Poll every 5 seconds for UI updates
@@ -110,4 +112,30 @@ export function useServerHealth() {
   }, []);
 
   return { isConnected, checking };
+}
+
+export function useAlerts() {
+  const [data, setData] = useState<AlertsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const alerts = await fetchAlerts();
+      setData(alerts);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to fetch alerts');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const interval = setInterval(refresh, POLL_INTERVAL);
+    return () => clearInterval(interval);
+  }, [refresh]);
+
+  return { data, loading, error, refresh };
 }

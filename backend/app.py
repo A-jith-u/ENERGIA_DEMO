@@ -47,6 +47,7 @@ class SensorReading(Base):
     power = Column(Float, nullable=False)
     energy = Column(Float, default=0)
     frequency = Column(Float, default=50.0)  # AC frequency
+    human_detected = Column(Integer, default=None)  # 1 if human detected, 0 if not, None if no camera
     created_at = Column(DateTime, default=datetime.utcnow)
 
 # Create tables
@@ -56,12 +57,15 @@ Base.metadata.create_all(bind=engine)
 
 class SensorDataIn(BaseModel):
     device_id: str
-    voltage: float = Field(..., ge=0, le=500)
-    current: float = Field(..., ge=0, le=100)
-    power_factor: float = Field(..., ge=0, le=1)
+    voltage: Optional[float] = Field(None, ge=0, le=500)
+    current: Optional[float] = Field(None, ge=0, le=100)
+    # Some firmware builds omit PF or use "pf"; accept missing/null and default later
+    power_factor: Optional[float] = Field(None, ge=0, le=1, alias="pf")
     power: Optional[float] = Field(None, ge=0)  # PZEM provides this directly
     energy: Optional[float] = Field(None, ge=0)  # Total energy consumed (kWh)
     frequency: Optional[float] = Field(None, ge=0, le=100)  # AC frequency (Hz)
+    human_detected: Optional[int] = Field(None, ge=0, le=1)  # 1 if human detected, 0 if not
+    human_present: Optional[int] = Field(None, ge=0, le=1, alias="human_present")  # Alias for camera payloads
 
 class DeviceOut(BaseModel):
     id: int
@@ -84,6 +88,7 @@ class ReadingOut(BaseModel):
     power_factor: float
     power: float
     energy: float
+    human_detected: Optional[int]
     created_at: datetime
     
     class Config:
@@ -126,6 +131,93 @@ def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "service": "ENERGIA API", "timestamp": datetime.utcnow().isoformat()}
 
+@app.post("/api/generate-mock-data")
+def generate_mock_data(num_readings: int = 50):
+    """
+    Generate mock PZEM data for testing the dashboard without ESP32
+    
+    Parameters:
+    - num_readings: Number of mock readings to generate (default: 50)
+    
+    Simulates data from 3 devices over time to populate the dashboard
+    """
+    import random
+    
+    print("[DEBUG] generate_mock_data called with num_readings:", num_readings)
+    db = SessionLocal()
+    try:
+        # Define mock devices
+        mock_devices = [
+            {"device_id": "ESP32-LAB-001", "room_name": "Computer Lab", "building": "Engineering Block", "floor": "Ground Floor"},
+            {"device_id": "ESP32-LAB-002", "room_name": "Electronics Lab", "building": "Engineering Block", "floor": "First Floor"},
+            {"device_id": "ESP32-ADMIN-001", "room_name": "Admin Office", "building": "Main Block", "floor": "Second Floor"},
+        ]
+        
+        # Create or update devices
+        for mock_dev in mock_devices:
+            device = db.query(Device).filter(Device.device_id == mock_dev["device_id"]).first()
+            if not device:
+                device = Device(
+                    device_id=mock_dev["device_id"],
+                    room_name=mock_dev["room_name"],
+                    building=mock_dev["building"],
+                    floor=mock_dev["floor"],
+                    is_active=True,
+                    last_seen=datetime.utcnow()
+                )
+                db.add(device)
+        db.commit()
+        
+        # Generate mock readings
+        readings_created = 0
+        for i in range(num_readings):
+            for device_info in mock_devices:
+                device_id = device_info["device_id"]
+                
+                # Simulate realistic PZEM data with some variation
+                voltage = 230 + random.uniform(-5, 5)  # 225-235V
+                current = random.uniform(2, 15)  # 2-15A depending on device
+                power_factor = random.uniform(0.85, 0.98)  # 85-98% PF
+                power = voltage * current * power_factor
+                energy = random.uniform(30, 100)  # kWh
+                frequency = 50 + random.uniform(-0.2, 0.2)  # 49.8-50.2 Hz
+                
+                # Create reading with timestamp spread over last 2 hours
+                time_offset = timedelta(minutes=int((num_readings - i - 1) * 120 / num_readings))
+                timestamp = datetime.utcnow() - time_offset
+                
+                reading = SensorReading(
+                    device_id=device_id,
+                    voltage=round(voltage, 2),
+                    current=round(current, 2),
+                    power_factor=round(power_factor, 2),
+                    power=round(power, 2),
+                    energy=round(energy, 2),
+                    frequency=round(frequency, 2),
+                    created_at=timestamp
+                )
+                db.add(reading)
+                readings_created += 1
+        
+        db.commit()
+        
+        print(f"[DEBUG] Successfully created {readings_created} readings")
+        return {
+            "success": True,
+            "message": f"Generated {readings_created} mock readings across {len(mock_devices)} devices",
+            "devices_created": len(mock_devices),
+            "readings_per_device": num_readings,
+            "total_readings": readings_created
+        }
+    except Exception as e:
+        print(f"[ERROR] Exception in generate_mock_data: {str(e)}")
+        import traceback
+        traceback.print_exc()
+        db.rollback()
+        return {"success": False, "error": str(e)}
+    finally:
+        db.close()
+
 @app.post("/api/sensor-data")
 def receive_sensor_data(data: SensorDataIn):
     """
@@ -143,9 +235,14 @@ def receive_sensor_data(data: SensorDataIn):
     db = SessionLocal()
     try:
         # Use power from PZEM if provided, otherwise calculate
-        power = data.power if data.power is not None else (data.voltage * data.current * data.power_factor)
+        v = data.voltage if data.voltage is not None else 0.0
+        c = data.current if data.current is not None else 0.0
+        pf = data.power_factor if data.power_factor is not None else 0.95
+        # If power provided, use it; otherwise calculate safely
+        power = data.power if data.power is not None else (v * c * pf)
         energy = data.energy if data.energy is not None else 0
         frequency = data.frequency if data.frequency is not None else 50.0
+        human_flag = data.human_detected if data.human_detected is not None else data.human_present
         
         # Check if device exists, create if not
         device = db.query(Device).filter(Device.device_id == data.device_id).first()
@@ -163,20 +260,30 @@ def receive_sensor_data(data: SensorDataIn):
         # Create reading
         reading = SensorReading(
             device_id=data.device_id,
-            voltage=data.voltage,
-            current=data.current,
-            power_factor=data.power_factor,
+            voltage=v,
+            current=c,
+            power_factor=pf,
             power=power,
             energy=energy,
-            frequency=frequency
+            frequency=frequency,
+            human_detected=human_flag
         )
         db.add(reading)
         db.commit()
+        
+        # Check for alert condition: power consumption but no human detected
+        alert = False
+        alert_message = None
+        if data.human_detected == 0 and power > 10:  # 10W threshold to ignore standby power
+            alert = True
+            alert_message = f"Alert: Power consumption detected ({power:.1f}W) but no human presence in {device.room_name}"
         
         return {
             "success": True,
             "device_id": data.device_id,
             "power": round(power, 2),
+            "alert": alert,
+            "alert_message": alert_message,
             "timestamp": datetime.utcnow().isoformat()
         }
     finally:
@@ -251,6 +358,42 @@ def get_readings(
     finally:
         db.close()
 
+@app.get("/api/alerts")
+def get_alerts():
+    """Get active alerts for rooms with consumption but no human presence"""
+    db = SessionLocal()
+    try:
+        devices = db.query(Device).filter(Device.is_active == True).all()
+        alerts = []
+        
+        for device in devices:
+            # Get latest reading
+            latest = db.query(SensorReading)\
+                .filter(SensorReading.device_id == device.device_id)\
+                .order_by(SensorReading.created_at.desc())\
+                .first()
+            
+            if latest and latest.human_detected == 0 and latest.power > 10:
+                alerts.append({
+                    "device_id": device.device_id,
+                    "room_name": device.room_name,
+                    "building": device.building,
+                    "floor": device.floor,
+                    "power": round(latest.power, 2),
+                    "voltage": round(latest.voltage, 2),
+                    "current": round(latest.current, 2),
+                    "timestamp": latest.created_at.isoformat(),
+                    "message": f"Power consumption detected ({latest.power:.1f}W) but no human presence"
+                })
+        
+        return {
+            "alert_count": len(alerts),
+            "alerts": alerts,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+    finally:
+        db.close()
+
 @app.get("/api/readings/latest")
 def get_latest_readings():
     """Get the latest reading for each device"""
@@ -276,10 +419,14 @@ def get_latest_readings():
                         "last_seen": device.last_seen.isoformat() if device.last_seen else None
                     },
                     "reading": {
+                        "id": latest.id,
                         "voltage": latest.voltage,
                         "current": latest.current,
                         "power_factor": latest.power_factor,
                         "power": latest.power,
+                        "energy": latest.energy,
+                        "frequency": latest.frequency,
+                        "human_detected": latest.human_detected,
                         "created_at": latest.created_at.isoformat()
                     }
                 })
@@ -346,6 +493,31 @@ def get_device_history(device_id: str, hours: int = Query(24, le=168)):
             .order_by(SensorReading.created_at.asc())\
             .all()
         return readings
+    finally:
+        db.close()
+
+@app.delete("/api/devices/cleanup-inactive")
+def cleanup_inactive_devices():
+    """Remove devices that have never sent data (last_seen is null)"""
+    db = SessionLocal()
+    try:
+        # Delete devices with no activity
+        inactive_devices = db.query(Device).filter(Device.last_seen == None).all()
+        device_ids = [d.device_id for d in inactive_devices]
+        
+        # Delete their readings too
+        for device_id in device_ids:
+            db.query(SensorReading).filter(SensorReading.device_id == device_id).delete()
+        
+        # Delete the devices
+        deleted_count = db.query(Device).filter(Device.last_seen == None).delete()
+        db.commit()
+        
+        return {
+            "success": True,
+            "message": f"Removed {deleted_count} inactive devices",
+            "removed_devices": device_ids
+        }
     finally:
         db.close()
 

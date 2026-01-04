@@ -1,4 +1,4 @@
-import { Zap, Thermometer, Activity, MapPin, Clock } from 'lucide-react';
+import { Zap, Thermometer, Activity, MapPin, Clock, User, UserX } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { DeviceWithReading } from '@/lib/api';
 import { formatDistanceToNow } from 'date-fns';
@@ -18,6 +18,9 @@ export function RoomCard({ data, onClick }: RoomCardProps) {
     ? formatDistanceToNow(new Date(device.last_seen), { addSuffix: true })
     : 'Never';
   
+  const humanDetected = reading?.human_detected;
+  const hasHumanDetection = humanDetected !== null && humanDetected !== undefined;
+  
   return (
     <div
       onClick={onClick}
@@ -31,6 +34,28 @@ export function RoomCard({ data, onClick }: RoomCardProps) {
         'absolute right-4 top-4 h-3 w-3 rounded-full',
         isOnline ? 'bg-success animate-pulse' : 'bg-offline'
       )} />
+      
+      {/* Human Presence Indicator */}
+      {hasHumanDetection && (
+        <div className={cn(
+          'absolute right-12 top-3 flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium border',
+          humanDetected === 1 
+            ? 'bg-success/10 border-success/30 text-success' 
+            : 'bg-muted/50 border-border text-muted-foreground'
+        )}>
+          {humanDetected === 1 ? (
+            <>
+              <User className="h-3 w-3" />
+              <span>Present</span>
+            </>
+          ) : (
+            <>
+              <UserX className="h-3 w-3" />
+              <span>Absent</span>
+            </>
+          )}
+        </div>
+      )}
       
       {/* Room info */}
       <div className="mb-4">
